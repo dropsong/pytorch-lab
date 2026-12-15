@@ -248,7 +248,43 @@ class Decoder(nn.Module):
         context, attention_weights = self.attention(hidden, encoder_outputs, source_mask)
         # The GRU receives both "what was the previous word" and "what source info matters now".
         final_input = torch.cat([context.unsqueeze(1), embedded], dim=-1)
+        """
+        context              (64, 1024)      ← 2 维，没有时间维, 64 只是示例
+        context.unsqueeze(1) (64, 1, 1024)
+        embedded             (64, 1, 256)
+        torch.cat(..., -1)   (64, 1, 1280)   ← 只有最后一维变了：1024 + 256
+        - 只有 dim 指定的那一维可以不等，其余维度的长度必须完全相同
+        - 实现上是一次新内存分配，把 context.unsqueeze(1) 的 H 列和 embedded 的 E 列按顺序拷进同一行，结果通常是 contiguous 的。所以顺序有意义：前 H 列来自 context，后 E 列来自 token embedding。如果换成 torch.cat([embedded, context.unsqueeze(1)], dim=-1)，数值也合法，但相当于把 GRU 输入权重的列块顺序调换了——权重形状一致、训练也能跑，只是不能和按旧顺序训练的 checkpoint 直接混用。
+        - PyTorch 里 cat 是可微的，反向传播等价于沿该维做切片：梯度前 H 列回传给 context（再经注意力回传到 encoder 和 hidden），后 E 列回传给 embedded（再回传到 nn.Embedding 的查表行）。
+        """
         output, hidden = self.gru(final_input, hidden)
+        """
+        对照 rnn.png 与 gru.png 理解 output, h_n = self.gru(input, h_0)（详见同目录 NOTES.md）：
+
+        1. 先破除最大误解：这里的 output 并不是 rnn.png 里的输出层 O（乘以权重 V 后的结果）！
+           - 看 gru.png：一个 GRU 单元接收上一时刻隐状态 H_{t-1} 和当前输入 X_t，内部经过重置门 R_t、
+             更新门 Z_t 和候选隐状态 H̃_t，最后只产生一个结果——当前时刻的新隐状态 H_t。
+           - PyTorch 的 nn.GRU 内部不包含输出层投影 V；rnn.png 里的 V -> O_t 对应下面一行的 self.fc。
+
+        2. 既然 GRU 只算隐状态 H_t，为什么返回 output 和 h_n 两个张量？
+           PyTorch 的 nn.GRU 支持“横向按时间展开（L 步，见 rnn.png 右图）”和“纵向多层堆叠（num_layers 层）”。
+           把所有隐状态排成一张 (层数 × 时间步) 的二维网格：
+             • output（形状 (B, L, D*H)，batch_first=True）：取【最顶层】在【所有时间步 t=1..L】的隐状态，
+               即网格的最上面一行，通常送给下游层（如 Attention 或 self.fc）。
+             • h_n   （形状 (D*num_layers, B, H)）        ：取【所有层】在【最后一个时间步 t=L】的隐状态，
+               即网格的最右边一列，用来作为下一次调用 GRU 的初始隐状态 h_0（每一层都需要续上自己的状态）。
+           单向（D=1）时，网格右上角 H_L^(top) 同时落在两者里：output[:, -1, :] == h_n[-1, :, :]。
+
+        3. 回到本项目代码（num_layers=1, bidirectional=False => D=1）：
+           - Encoder（第 198 行）一次输入整句，L = T_in：
+             outputs 是整条时间线 [H_1, ..., H_{T_in}]（给 Attention 用），hidden 只取最后一步 H_{T_in}。
+           - Decoder（这里）每次循环只输入 1 个 token，所以 L = 1，相当于 gru.png 的单步单元只跑 1 次：
+             output 形状 (B, 1, H)，hidden 形状 (1, B, H) —— 两者数值完全相同（都是同一个 H_t），
+             只是维度顺序不同（output.squeeze(1) == hidden.squeeze(0)）。
+           - 分开使用纯粹是为了语义清晰并兼容多层 GRU：
+             output.squeeze(1) 交给 self.fc（即 rnn.png 的 V）输出词表 logits（O_t）；
+             hidden 保持 (1, B, H) 原样返回，作为下一步的 H_{t-1} 传回 GRU 和 Attention。
+        """
         # logits are raw scores over the target vocabulary; cross_entropy applies softmax internally.
         logits = self.fc(output.squeeze(1))
         return logits, hidden, attention_weights
